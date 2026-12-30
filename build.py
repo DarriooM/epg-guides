@@ -1,7 +1,9 @@
 """Merge EPGShare country guides into balkan.xml.gz and english.xml.gz, and list their
 channels in index.html. Standard library only.
 
-usage: build.py OUT_DIR [CACHE_DIR]     (CACHE_DIR: reuse already downloaded files)
+usage: build.py OUT_DIR [IPTV_DIR] [CACHE_DIR]
+IPTV_DIR: files made by iptv-org's grabber, merged into iptv.xml.gz (without them the last
+published iptv.xml.gz is kept). CACHE_DIR: reuse already downloaded EPGShare files.
 If any source is missing or looks broken, nothing is written and the exit code is 1,
 so the last good guides stay online.
 """
@@ -10,6 +12,7 @@ import concurrent.futures as F
 import xml.etree.ElementTree as E
 
 BASE = "https://epgshare01.online/epgshare01/epg_ripper_{}.xml.gz"
+SITE = "https://darrioom.github.io/epg-guides/"
 GUIDES = {"balkan": ["RS1", "HR1", "BA1"], "english": ["UK1", "US2", "CA2"]}
 MIN_CHANNELS = 50          # fewer than this with upcoming shows = broken source
 DAYS_AHEAD = 4
@@ -88,46 +91,55 @@ def key(text):
     return re.sub(r"\bhd\b|\([^)]*\)|[\W_]+", "", (text or "").lower())
 
 
-def fix_serbia(src):
-    """EPGShare's Serbian file has a group of channels, those written with a +01:00/+02:00
-    offset instead of +00:00, that ran exactly 1 h late in Dec 2026. Measure the error against the
-    same channels in the Croatian and Bosnian files on every run, and undo it."""
-    def starts(progs):
+def measure(chans, progs, ids, others):
+    """Compare channels `ids` with same-named channels in `others` [(channels, programmes)].
+    Returns (minutes to add, how many comparisons agree, how many were made)."""
+    def starts(items):
         out = C.defaultdict(set)
-        for p in progs:
+        for p in items:
             out[key(p.findtext("title"))].add(int(D.datetime.strptime(p.get("start"), FMT).timestamp()) // 60)
         return out
 
-    chans, progs = src["RS1"]
-    group = [i for i in progs if not progs[i][0].get("start").endswith("+0000")]
-    if not group:
-        return print("RS1: no local-time channels, nothing to correct")
     ref = C.defaultdict(list)
-    for code in ("HR1", "BA1"):
-        for i, c in src[code][0].items():
-            if i in src[code][1]:
-                ref[key(c.findtext("display-name"))].append(starts(src[code][1][i]))
+    for oc, op in others:
+        for i, c in oc.items():
+            if i in op:
+                ref[key(c.findtext("display-name"))].append(op[i])
     votes = C.Counter()
-    for i in group:
-        if i not in chans:
-            continue
-        mine = starts(progs[i])
-        for other in ref.get(key(chans[i].findtext("display-name")), ()):
+    for i in ids:
+        same = ref.get(key(chans[i].findtext("display-name")), ()) if i in chans else ()
+        mine = starts(progs[i]) if same else {}
+        for other in map(starts, same):
             diff = C.Counter(b - a for t in mine if len(t) > 3 for a in mine[t] for b in other.get(t, ()) if abs(b - a) <= 180)
             if diff and diff.most_common(1)[0][1] >= 8:
                 votes[diff.most_common(1)[0][0]] += 1
     shift, n = votes.most_common(1)[0] if votes else (0, 0)
-    print(f"RS1: {len(group)} local-time channels, measured shift {shift} min ({n} of {sum(votes.values())} comparisons agree)")
-    if n < 15 or n < 0.8 * sum(votes.values()):
-        raise SystemExit("cannot tell the Serbian time shift, keeping the previous guides")
-    for i in group:
+    return shift, n, sum(votes.values())
+
+
+def move(progs, ids, minutes):
+    for i in ids:
         for p in progs[i]:
             for k in ("start", "stop"):
-                p.set(k, (D.datetime.strptime(p.get(k), FMT) + D.timedelta(minutes=shift)).strftime(FMT))
+                p.set(k, (D.datetime.strptime(p.get(k), FMT) + D.timedelta(minutes=minutes)).strftime(FMT))
+
+
+def fix_serbia(src):
+    """EPGShare's Serbian file has a group of channels, those written with a +01:00/+02:00
+    offset instead of +00:00, that ran exactly 1 h late in Dec 2026. Measure the error against the
+    same channels in the Croatian and Bosnian files on every run, and undo it."""
+    chans, progs = src["RS1"]
+    group = [i for i in progs if not progs[i][0].get("start").endswith("+0000")]
+    if not group:
+        return print("RS1: no local-time channels, nothing to correct")
+    shift, n, total = measure(chans, progs, group, [src["HR1"], src["BA1"]])
+    print(f"RS1: {len(group)} local-time channels, measured shift {shift} min ({n} of {total} comparisons agree)")
+    if n < 15 or n < 0.8 * total:
+        raise SystemExit("cannot tell the Serbian time shift, keeping the previous guides")
+    move(progs, group, shift)
 
 
 def build(name, blobs, now, keep):
-    tv = E.Element("tv", {"generator-info-name": "epg-guides, data from epgshare01.online"})
     chans, progs, rows = {}, {}, []
     src = {code: read(blobs[code], now, keep) for code in GUIDES[name]}
     if name == "balkan":
@@ -142,10 +154,44 @@ def build(name, blobs, now, keep):
             if i not in chans:
                 chans[i], progs[i] = c[i], p[i]
                 rows.append((" ".join((c[i].findtext("display-name") or i).split()), i, COUNTRY[code]))
+    return to_xml(chans, progs), rows, (chans, progs)
+
+
+def to_xml(chans, progs):
+    tv = E.Element("tv", {"generator-info-name": "epg-guides"})
     tv.extend(chans.values())
     for i in chans:
         tv.extend(progs[i])
-    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + E.tostring(tv, encoding="utf-8"), rows
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + E.tostring(tv, encoding="utf-8")
+
+
+def build_iptv(folder, now, balkan):
+    """Merge the grabbed operator files, checking each operator's clock against the Balkan guide."""
+    chans, progs = {}, {}
+    for f in sorted(os.listdir(folder)) if folder and os.path.isdir(folder) else []:
+        if not f.endswith(".xml"):
+            continue
+        try:
+            c, p = read(gzip.compress(open(os.path.join(folder, f), "rb").read()), now)
+        except E.ParseError as err:
+            print(f"iptv    {f}: unreadable, skipped ({err})")
+            continue
+        live = [i for i in c if i in p]
+        shift, n, total = measure(c, p, live, [balkan])
+        sure = n >= 8 and n >= 0.8 * total
+        print(f"iptv    {f}: {len(live)} of {len(c)} channels, {sum(len(p[i]) for i in live)} entries, shift {shift} min ({n} of {total} agree){'' if sure else ', NOT SURE'}")
+        if sure and shift:
+            move(p, live, shift)
+        for i in live:
+            if i not in chans:
+                chans[i], progs[i] = c[i], p[i]
+    if len(chans) >= MIN_CHANNELS:
+        return to_xml(chans, progs)
+    print("iptv    too few channels, keeping the published file")
+    try:
+        return gzip.decompress(urllib.request.urlopen(SITE + "iptv.xml.gz", timeout=60).read())
+    except OSError:
+        return None
 
 
 def section(name, rows):
@@ -156,7 +202,7 @@ def section(name, rows):
             f"<table><thead><tr><th>Channel name<th>Channel ID<th>From</thead><tbody>{body}</tbody></table></section>")
 
 
-def main(out, cache=None):
+def main(out, iptv=None, cache=None):
     now = D.datetime.now(D.timezone.utc)
     here = os.path.dirname(os.path.abspath(__file__))
     codes = [c for g in GUIDES.values() for c in g]
@@ -166,7 +212,15 @@ def main(out, cache=None):
     for name in GUIDES:
         f = os.path.join(here, f"keep_{name}.txt")
         keep = set(open(f, encoding="utf-8").read().split("\n")) - {""} if os.path.exists(f) else None
-        done[name] = build(name, blobs, now, keep)
+        xml, rows, parsed = build(name, blobs, now, keep)
+        done[name] = xml, rows
+        if name == "balkan":
+            balkan = parsed
+    xml = build_iptv(iptv, now, balkan)
+    if xml:
+        where = {"ba": "Bosnia", "me": "Montenegro", "rs": "Serbia", "hr": "Croatia"}
+        rows = [(c.findtext("display-name"), c.get("id"), where[c.get("id").rsplit(".", 1)[-1]]) for c in E.fromstring(xml).iter("channel")]
+        done["iptv"] = xml, rows
     os.makedirs(out, exist_ok=True)
     for name, (xml, _) in done.items():
         gz = gzip.compress(xml, 9)
