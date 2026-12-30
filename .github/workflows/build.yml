@@ -8,14 +8,48 @@ on:
     branches: [main]
 permissions:
   contents: read
-  pages: write
-  id-token: write
 concurrency:
   group: pages
 jobs:
+  # Runs iptv-org's code, so it gets read-only access. If it fails, the other guides still build.
+  iptv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: git clone --depth 1 https://github.com/iptv-org/epg.git ../epg
+      - run: npm install --no-audit --no-fund
+        working-directory: ../epg
+      - run: python3 iptv_channels.py ../epg ../epg/lists
+      - name: Download the operators' guides
+        working-directory: ../epg
+        run: |
+          mkdir -p raw logs
+          for f in lists/*.channels.xml; do
+            n=$(basename "$f" .channels.xml)
+            timeout 25m npm run grab --- --channels="$f" --output="raw/$n.xml" --days=2 --maxConnections=5 --timeout=20000 > "logs/$n.txt" 2>&1 &
+          done
+          wait
+          for f in logs/*.txt; do echo "== $f: $(grep -c ERR: "$f") errors"; grep ERR: "$f" | sort | uniq -c | sort -rn | head -3; tail -n 2 "$f"; done
+          ls -l raw
+          mv raw "$GITHUB_WORKSPACE/raw"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iptv
+          path: raw
   build:
+    needs: iptv
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -24,7 +58,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python build.py site
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: iptv
+          path: iptv
+      - run: python build.py site iptv
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
