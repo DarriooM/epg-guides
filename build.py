@@ -98,7 +98,7 @@ def measure(chans, progs, ids, others):
         out = C.defaultdict(set)
         for p in items:
             out[key(p.findtext("title"))].add(int(D.datetime.strptime(p.get("start"), FMT).timestamp()) // 60)
-        return out
+        return {t: min(v) for t, v in out.items() if len(v) == 1 and len(t) > 3}  # repeats give false matches
 
     ref = C.defaultdict(list)
     for oc, op in others:
@@ -110,8 +110,8 @@ def measure(chans, progs, ids, others):
         same = ref.get(key(chans[i].findtext("display-name")), ()) if i in chans else ()
         mine = starts(progs[i]) if same else {}
         for other in map(starts, same):
-            diff = C.Counter(b - a for t in mine if len(t) > 3 for a in mine[t] for b in other.get(t, ()) if abs(b - a) <= 180)
-            if diff and diff.most_common(1)[0][1] >= 8:
+            diff = C.Counter(other[t] - mine[t] for t in mine if t in other and abs(other[t] - mine[t]) <= 180)
+            if diff and diff.most_common(1)[0][1] >= 4:
                 votes[diff.most_common(1)[0][0]] += 1
     shift, n = votes.most_common(1)[0] if votes else (0, 0)
     return shift, n, sum(votes.values())
@@ -134,7 +134,7 @@ def fix_serbia(src):
         return print("RS1: no local-time channels, nothing to correct")
     shift, n, total = measure(chans, progs, group, [src["HR1"], src["BA1"]])
     print(f"RS1: {len(group)} local-time channels, measured shift {shift} min ({n} of {total} comparisons agree)")
-    if n < 15 or n < 0.8 * total:
+    if n < 8 or n < 0.8 * total:
         raise SystemExit("cannot tell the Serbian time shift, keeping the previous guides")
     move(progs, group, shift)
 
@@ -167,7 +167,7 @@ def to_xml(chans, progs):
 
 def build_iptv(folder, now, balkan):
     """Merge the grabbed operator files, checking each operator's clock against the Balkan guide."""
-    chans, progs = {}, {}
+    chans, progs, seen = {}, {}, set()
     for f in sorted(os.listdir(folder)) if folder and os.path.isdir(folder) else []:
         if not f.endswith(".xml"):
             continue
@@ -180,10 +180,14 @@ def build_iptv(folder, now, balkan):
         shift, n, total = measure(c, p, live, [balkan])
         sure = n >= 8 and n >= 0.8 * total
         print(f"iptv    {f}: {len(live)} of {len(c)} channels, {sum(len(p[i]) for i in live)} entries, shift {shift} min ({n} of {total} agree){'' if sure else ', NOT SURE'}")
-        if sure and shift:
+        if shift and not sure:
+            continue    # clock looks wrong but can't be confirmed: better no listings than wrong ones
+        if shift:
             move(p, live, shift)
         for i in live:
-            if i not in chans:
+            name = key(c[i].findtext("display-name")) or i
+            if i not in chans and name not in seen:
+                seen.add(name)
                 chans[i], progs[i] = c[i], p[i]
     if len(chans) >= MIN_CHANNELS:
         return to_xml(chans, progs)
