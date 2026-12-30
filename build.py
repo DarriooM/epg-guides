@@ -1,10 +1,11 @@
-"""Merge EPGShare country guides into balkan.xml.gz and english.xml.gz. Standard library only.
+"""Merge EPGShare country guides into balkan.xml.gz and english.xml.gz, and list their
+channels in index.html. Standard library only.
 
 usage: build.py OUT_DIR [CACHE_DIR]     (CACHE_DIR: reuse already downloaded files)
 If any source is missing or looks broken, nothing is written and the exit code is 1,
 so the last good guides stay online.
 """
-import datetime as D, gzip, io, os, sys, time, urllib.request
+import datetime as D, gzip, html, io, os, sys, time, urllib.request
 import concurrent.futures as F
 import xml.etree.ElementTree as E
 
@@ -16,6 +17,15 @@ LONG = D.timedelta(hours=6)   # longer shows are split: Zero TV left an 8.5 h on
 PART = D.timedelta(hours=3)
 MAX_DESC = 300
 FMT = "%Y%m%d%H%M%S %z"
+COUNTRY = {"RS1": "Serbia", "HR1": "Croatia", "BA1": "Bosnia", "UK1": "UK", "US2": "US", "CA2": "Canada"}
+PAGE = """<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TV guide channel IDs</title><style>
+:root{color-scheme:light dark}body{font:16px/1.4 system-ui,sans-serif;max-width:900px;margin:0 auto;padding:16px}
+.bar{position:sticky;top:0;background:Canvas;padding:10px 0}input{font:inherit;width:100%;box-sizing:border-box;padding:10px;border:1px solid GrayText;border-radius:6px}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid #8884;vertical-align:top}code{overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}.n{color:GrayText;font-weight:400}
+</style><h1>TV guide channel IDs</h1><p>Updated DATE.</p><div class="bar"><input id="q" type="search" autocomplete="off" aria-label="Search channels" placeholder="Search name or ID"></div>BODY<script>
+const q=document.getElementById('q'),R=[...document.querySelectorAll('tbody tr')].map(e=>[e,e.textContent.toLowerCase()]);
+q.oninput=()=>{const w=q.value.toLowerCase().split(/\\s+/).filter(Boolean);R.forEach(([e,t])=>e.hidden=!w.every(x=>t.includes(x)));document.querySelectorAll('section').forEach(s=>s.querySelector('.n').textContent=s.querySelectorAll('tbody tr:not([hidden])').length)}
+</script></html>"""
 
 
 def fetch(code, cache=None):
@@ -75,7 +85,7 @@ def read(data, now, keep=None):
 
 def build(name, blobs, now, keep):
     tv = E.Element("tv", {"generator-info-name": "epg-guides, data from epgshare01.online"})
-    chans, progs = {}, {}
+    chans, progs, rows = {}, {}, []
     for code in GUIDES[name]:
         c, p = read(blobs[code], now, keep)
         live = [i for i in c if i in p]
@@ -85,10 +95,19 @@ def build(name, blobs, now, keep):
         for i in live:
             if i not in chans:
                 chans[i], progs[i] = c[i], p[i]
+                rows.append((" ".join((c[i].findtext("display-name") or i).split()), i, COUNTRY[code]))
     tv.extend(chans.values())
     for i in chans:
         tv.extend(progs[i])
-    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + E.tostring(tv, encoding="utf-8")
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + E.tostring(tv, encoding="utf-8"), rows
+
+
+def section(name, rows):
+    h = html.escape
+    rows = sorted(rows, key=lambda r: (r[0].lower(), r[1]))
+    body = "".join(f"<tr><td>{h(a)}<td><code>{h(b)}</code><td>{c}" for a, b, c in rows)
+    return (f'<section><h2>{name.capitalize()} <span class="n">{len(rows)}</span></h2><p><a href="{name}.xml.gz">{name}.xml.gz</a></p>'
+            f"<table><thead><tr><th>Channel name<th>Channel ID<th>From</thead><tbody>{body}</tbody></table></section>")
 
 
 def main(out, cache=None):
@@ -103,10 +122,12 @@ def main(out, cache=None):
         keep = set(open(f, encoding="utf-8").read().split("\n")) - {""} if os.path.exists(f) else None
         done[name] = build(name, blobs, now, keep)
     os.makedirs(out, exist_ok=True)
-    for name, xml in done.items():
+    for name, (xml, _) in done.items():
         gz = gzip.compress(xml, 9)
         open(os.path.join(out, name + ".xml.gz"), "wb").write(gz)
         print(f"{name}.xml.gz: {len(gz)/1e6:.1f} MB ({len(xml)/1e6:.0f} MB unpacked)")
+    page = PAGE.replace("DATE", now.strftime("%d %B %Y, %H:%M UTC")).replace("BODY", "".join(section(n, rows) for n, (_, rows) in done.items()))
+    open(os.path.join(out, "index.html"), "w", encoding="utf-8").write(page)
 
 
 if __name__ == "__main__":
