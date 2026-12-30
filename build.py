@@ -1,5 +1,5 @@
-"""Merge EPGShare country guides into balkan.xml.gz and english.xml.gz, and list their
-channels in index.html. Standard library only.
+"""Merge EPGShare country guides into balkan.xml.gz and english.xml.gz, and list all
+channels in index.html (the three Balkan guides as one list without duplicates). Standard library only.
 
 usage: build.py OUT_DIR [IPTV_DIR] [CACHE_DIR]
 IPTV_DIR: files made by iptv-org's grabber, merged into iptv.xml.gz (without them the last
@@ -7,7 +7,7 @@ published iptv.xml.gz is kept). CACHE_DIR: reuse already downloaded EPGShare fil
 If any source is missing or looks broken, nothing is written and the exit code is 1,
 so the last good guides stay online.
 """
-import collections as C, datetime as D, gzip, html, io, os, re, sys, time, urllib.request
+import collections as C, datetime as D, gzip, html, io, os, re, sys, time, unicodedata, urllib.request
 import concurrent.futures as F
 import xml.etree.ElementTree as E
 
@@ -24,7 +24,7 @@ COUNTRY = {"RS1": "Serbia", "HR1": "Croatia", "BA1": "Bosnia", "UK1": "UK", "US2
 PAGE = """<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TV guide channel IDs</title><style>
 :root{color-scheme:light dark}body{font:16px/1.4 system-ui,sans-serif;max-width:900px;margin:0 auto;padding:16px}
 .bar{position:sticky;top:0;background:Canvas;padding:10px 0}input{font:inherit;width:100%;box-sizing:border-box;padding:10px;border:1px solid GrayText;border-radius:6px}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid #8884;vertical-align:top}code{overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}.n{color:GrayText;font-weight:400}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid #8884;vertical-align:top}code{overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}.n,small,summary{color:GrayText;font-weight:400}td small{display:block}summary{cursor:pointer;font-size:.85em}details code{display:inline-block;margin-top:6px}
 </style><h1>TV guide channel IDs</h1><p>Updated DATE.</p><div class="bar"><input id="q" type="search" autocomplete="off" aria-label="Search channels" placeholder="Search name or ID"></div>BODY<script>
 const q=document.getElementById('q'),R=[...document.querySelectorAll('tbody tr')].map(e=>[e,e.textContent.toLowerCase()]);
 q.oninput=()=>{const w=q.value.toLowerCase().split(/\\s+/).filter(Boolean);R.forEach(([e,t])=>e.hidden=!w.every(x=>t.includes(x)));document.querySelectorAll('section').forEach(s=>s.querySelector('.n').textContent=s.querySelectorAll('tbody tr:not([hidden])').length)}
@@ -198,6 +198,93 @@ def build_iptv(folder, now, balkan):
         return None
 
 
+def same_name(name):
+    """Channel name for finding duplicates: no accents, spaces, HD or (country)."""
+    name = unicodedata.normalize("NFKD", name.replace("đ", "dj").replace("Đ", "Dj")).lower()
+    name = "".join(c for c in name if not unicodedata.combining(c))
+    name = re.sub(r"\([^)]*\)|\b(u?hd|fhd|sd)\b", "", name)
+    return re.sub(r"[\W_]+", "", re.sub(r"^sk\b", "sport klub", name))
+
+
+def loose_name(name):
+    """Like same_name, but Happy = Happy TV and RTCG = TVCG. Only trusted if schedules match too."""
+    name = re.sub(r"\brtcg", "tvcg", re.sub(r"(?i)\b(tv|televizija|television|channel)\b", " ", name).lower())
+    return same_name(name) or name
+
+
+def country(name, cid):
+    """Country of a channel: a (HR) or (BIH) in its name counts more than the end of its id."""
+    tag = re.search(r"\((HR|RS|SRB|BIH|BH|ME|CG)\)", name)
+    code = {"SRB": "rs", "BIH": "ba", "BH": "ba", "CG": "me"}.get(tag[1], tag[1].lower()) if tag else cid.rsplit(".", 1)[-1]
+    return {"ba": "Bosnia", "me": "Montenegro", "rs": "Serbia", "hr": "Croatia"}.get(code, "")
+
+
+def overlap(a, b):
+    """Share of start times two schedules have in common (0 if there is too little to compare)."""
+    if not a or not b:
+        return 0
+    lo, hi = max(min(a), min(b)), min(max(a), max(b))
+    a, b = ({x for x in s if lo <= x <= hi} for s in (a, b))
+    least = min(len(a), len(b))
+    return len(a & b) / least if least >= 5 else 0
+
+
+def merge_balkan(guides, extra):
+    """One entry per channel. guides: {guide: (channels, programmes)}; extra: rows of
+    epgorg_channels.tsv (id, name, id of the same channel elsewhere). Same-named channels are one
+    channel if their schedules match or they are from the same country; otherwise they stay
+    apart, e.g. N1 in Serbia and N1 in Croatia.
+    Returns [(name, countries, [(guide, id), ...best first])]."""
+    items, names = [], C.defaultdict(list)
+    for rank, (guide, (chans, progs)) in enumerate(guides.items()):
+        for i, c in chans.items():
+            starts = {p.get("start")[:12] + p.get("start")[-5:] for p in progs.get(i, ())}
+            starts = {int(D.datetime.strptime(x, "%Y%m%d%H%M%z").timestamp()) // 60 for x in starts}
+            real = len({p.findtext("title") for p in progs.get(i, ())}) > 3    # not just filler
+            name = " ".join((c.findtext("display-name") or i).split())
+            items.append(dict(g=guide, i=i, n=name, t=starts, o=(not real, rank, -len(starts), i), same=None))
+    for i, name, same in extra:
+        items.append(dict(g="iptv-epg.org", i=i, n=name, t=set(), o=(False, 9, 0, i), same=same))
+    for x in items:
+        x["c"], x["k"] = country(x["n"], x["i"]), same_name(x["n"])
+        names[loose_name(x["n"])].append(x)
+    out = []
+    for group in names.values():
+        up = list(range(len(group)))
+
+        def top(k):
+            while up[k] != k:
+                k = up[k]
+            return k
+
+        for a, x in enumerate(group):
+            for b in range(a):
+                y = group[b]
+                same = x["k"] == y["k"]
+                if same and x["c"] == y["c"] or y["i"] == x["same"] or overlap(x["t"], y["t"]) >= (0.6 if same else 0.7):
+                    up[top(a)] = top(b)
+        parts = C.defaultdict(list)
+        for k, x in enumerate(group):
+            parts[top(k)].append(x)
+        for part in parts.values():
+            part.sort(key=lambda x: x["o"])
+            name = re.sub(r"\s*\((RS|BIH|BH|ME|SRB|HR|CG)\)/?", "", part[0]["n"])
+            out.append((name, ", ".join(sorted({x["c"] for x in part} - {""})), [(x["g"], x["i"]) for x in part]))
+    return sorted(out, key=lambda r: (r[0].lower(), r[1]))
+
+
+def balkan_section(rows):
+    h = html.escape
+    body = ""
+    for name, countries, ids in rows:
+        more = "".join(f"<br><code>{h(i)}</code> {g}" for g, i in ids[1:])
+        more = f"<details><summary>{len(ids) - 1} more</summary>{more[4:]}</details>" if more else ""
+        body += f"<tr><td>{h(name)}<small>{countries}</small><td><code>{h(ids[0][1])}</code>{more}<td>{ids[0][0]}"
+    return (f'<section><h2>Balkan <span class="n">{len(rows)}</span></h2><p>Guides: <a href="balkan.xml.gz">Balkan</a>, '
+            '<a href="iptv.xml.gz">iptv-org</a> and iptv-epg.org. An ID only works if the guide next to it is added in your player.</p>'
+            f"<table><thead><tr><th>Channel<th>Channel ID<th>Guide</thead><tbody>{body}</tbody></table></section>")
+
+
 def section(name, rows):
     h = html.escape
     rows = sorted(rows, key=lambda r: (r[0].lower(), r[1]))
@@ -220,17 +307,22 @@ def main(out, iptv=None, cache=None):
         done[name] = xml, rows
         if name == "balkan":
             balkan = parsed
-    xml = build_iptv(iptv, now, balkan)
+    xml_iptv = xml = build_iptv(iptv, now, balkan)
     if xml:
-        where = {"ba": "Bosnia", "me": "Montenegro", "rs": "Serbia", "hr": "Croatia"}
-        rows = [(c.findtext("display-name"), c.get("id"), where[c.get("id").rsplit(".", 1)[-1]]) for c in E.fromstring(xml).iter("channel")]
-        done["iptv"] = xml, rows
+        done["iptv"] = xml, None
     os.makedirs(out, exist_ok=True)
     for name, (xml, _) in done.items():
         gz = gzip.compress(xml, 9)
         open(os.path.join(out, name + ".xml.gz"), "wb").write(gz)
         print(f"{name}.xml.gz: {len(gz)/1e6:.1f} MB ({len(xml)/1e6:.0f} MB unpacked)")
-    page = PAGE.replace("DATE", now.strftime("%d %B %Y, %H:%M UTC")).replace("BODY", "".join(section(n, rows) for n, (_, rows) in done.items()))
+    guides = {"Balkan": balkan}
+    if xml_iptv:
+        guides["iptv-org"] = read(gzip.compress(xml_iptv, 1), now)
+    f = os.path.join(here, "epgorg_channels.tsv")
+    extra = [x.split("\t") for x in open(f, encoding="utf-8").read().splitlines()] if os.path.exists(f) else []
+    merged = merge_balkan(guides, extra)
+    print(f"page: {len(merged)} Balkan channels from {sum(len(r[2]) for r in merged)} IDs")
+    page = PAGE.replace("DATE", now.strftime("%d %B %Y, %H:%M UTC")).replace("BODY", balkan_section(merged) + section("english", done["english"][1]))
     open(os.path.join(out, "index.html"), "w", encoding="utf-8").write(page)
 
 
