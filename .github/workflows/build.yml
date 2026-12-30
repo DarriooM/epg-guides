@@ -34,6 +34,7 @@ jobs:
             timeout 25m npm run grab --- --channels="$f" --output="raw/$n.xml" --days=2 --maxConnections=5 --timeout=20000 > "logs/$n.txt" 2>&1 &
           done
           wait
+          cp lists/z_mts.xml raw/ || true
           for f in logs/*.txt; do echo "== $f: $(grep -c ERR: "$f") errors"; grep ERR: "$f" | sort | uniq -c | sort -rn | head -3; tail -n 2 "$f"; done
           ls -l raw
           mv raw "$GITHUB_WORKSPACE/raw"
