@@ -5,7 +5,7 @@ usage: build.py OUT_DIR [CACHE_DIR]     (CACHE_DIR: reuse already downloaded fil
 If any source is missing or looks broken, nothing is written and the exit code is 1,
 so the last good guides stay online.
 """
-import datetime as D, gzip, html, io, os, sys, time, urllib.request
+import collections as C, datetime as D, gzip, html, io, os, re, sys, time, urllib.request
 import concurrent.futures as F
 import xml.etree.ElementTree as E
 
@@ -83,11 +83,57 @@ def read(data, now, keep=None):
     return chans, progs
 
 
+def key(text):
+    """Name or title without HD, (country) and punctuation, for comparing sources."""
+    return re.sub(r"\bhd\b|\([^)]*\)|[\W_]+", "", (text or "").lower())
+
+
+def fix_serbia(src):
+    """EPGShare's Serbian file has a group of channels, those written with a +01:00/+02:00
+    offset instead of +00:00, that ran exactly 1 h late in Dec 2026. Measure the error against the
+    same channels in the Croatian and Bosnian files on every run, and undo it."""
+    def starts(progs):
+        out = C.defaultdict(set)
+        for p in progs:
+            out[key(p.findtext("title"))].add(int(D.datetime.strptime(p.get("start"), FMT).timestamp()) // 60)
+        return out
+
+    chans, progs = src["RS1"]
+    group = [i for i in progs if not progs[i][0].get("start").endswith("+0000")]
+    if not group:
+        return print("RS1: no local-time channels, nothing to correct")
+    ref = C.defaultdict(list)
+    for code in ("HR1", "BA1"):
+        for i, c in src[code][0].items():
+            if i in src[code][1]:
+                ref[key(c.findtext("display-name"))].append(starts(src[code][1][i]))
+    votes = C.Counter()
+    for i in group:
+        if i not in chans:
+            continue
+        mine = starts(progs[i])
+        for other in ref.get(key(chans[i].findtext("display-name")), ()):
+            diff = C.Counter(b - a for t in mine if len(t) > 3 for a in mine[t] for b in other.get(t, ()) if abs(b - a) <= 180)
+            if diff and diff.most_common(1)[0][1] >= 8:
+                votes[diff.most_common(1)[0][0]] += 1
+    shift, n = votes.most_common(1)[0] if votes else (0, 0)
+    print(f"RS1: {len(group)} local-time channels, measured shift {shift} min ({n} of {sum(votes.values())} comparisons agree)")
+    if n < 15 or n < 0.8 * sum(votes.values()):
+        raise SystemExit("cannot tell the Serbian time shift, keeping the previous guides")
+    for i in group:
+        for p in progs[i]:
+            for k in ("start", "stop"):
+                p.set(k, (D.datetime.strptime(p.get(k), FMT) + D.timedelta(minutes=shift)).strftime(FMT))
+
+
 def build(name, blobs, now, keep):
     tv = E.Element("tv", {"generator-info-name": "epg-guides, data from epgshare01.online"})
     chans, progs, rows = {}, {}, []
+    src = {code: read(blobs[code], now, keep) for code in GUIDES[name]}
+    if name == "balkan":
+        fix_serbia(src)
     for code in GUIDES[name]:
-        c, p = read(blobs[code], now, keep)
+        c, p = src[code]
         live = [i for i in c if i in p]
         print(f"{name:8}{code}: {len(live)} channels, {sum(len(p[i]) for i in live)} entries")
         if len(live) < MIN_CHANNELS:
